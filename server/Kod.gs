@@ -2,7 +2,7 @@
 // Müştərilər vərəqində: tarixi dəyiş — uzadılır; Status = "dayandırılıb" — dayandırılır.
 const NC = 11;
 const C = { phone: 0, name: 1, plan: 2, until: 3, status: 4, code: 5, dev: 6, seen: 7, ver: 8, reg: 9, note: 10 };
-const HEAD = ['Telefon', 'Ad / şirkət', 'Plan', 'Bitmə tarixi', 'Status', 'Hesab kodu', 'Cihaz ID', 'Son giriş', 'Versiya', 'Qeydiyyat', 'Qeyd'];
+const HEAD = ['Telefon', 'Ad / şirkət', 'Plan', 'Bitmə tarixi', 'Status', 'Hesab kodu', 'Cihaz ID', 'Son yoxlama (avtomatik)', 'Versiya', 'Qeydiyyat', 'Qeyd'];
 const PRIV = `__PEM__`;   // gizli açar yalnız Google hesabındakı nüsxədədir
 
 const book = () => SpreadsheetApp.getActive();
@@ -49,11 +49,15 @@ function handle(q) {
       return { ok: true, status: stop ? 'dayandirilib' : 'aktiv', until, plan: String(r[C.plan] || ''), name: String(r[C.name] || ''), phone: pretty(digits(r[C.phone])), code: String(r[C.code] || ''), contact,
         key: !stop && until ? sign(dev, String(r[C.name] || ''), until) : '' };
     };
+    const EXTRA = ['Yeniləyici (son işləmə)', 'Son istifadə'];   // L, M sütunları
+    try { const h = s.getRange(1, 1, 1, NC + 2).getValues()[0]; if (h[C.seen] !== HEAD[C.seen] || h[NC] !== EXTRA[0] || h[NC + 1] !== EXTRA[1]) { s.getRange(1, C.seen + 1).setValue(HEAD[C.seen]); s.getRange(1, NC + 1, 1, 2).setValues([EXTRA]).setFontWeight('bold').setBackground('#0d2229').setFontColor('#ffffff'); } } catch (x) {}
     const touch = i => { s.getRange(i + 2, C.seen + 1, 1, 2).setValues([[now, ver]]); if (q.upd != null) s.getRange(i + 2, NC + 1).setValue(String(q.upd).slice(0, 120)); };   // L sütunu: yeniləyicinin son işləməsi
     if (q.a === 'sync') {
       const i = find(r => String(r[C.dev]).trim() === dev);
       if (i < 0) return { ok: false, reason: 'yoxdur', contact };
-      touch(i); logUsage(rows[i], q.usage); return resp(i);
+      touch(i); logUsage(rows[i], q.usage);
+      if (q.usage && Object.keys(q.usage).some(k => +q.usage[k] > 0)) s.getRange(i + 2, NC + 2).setValue(now).setNumberFormat('dd.MM.yyyy HH:mm');   // M: müştəri funksiyanı həqiqətən işlədib
+      return resp(i);
     }
     if (q.a === 'login') {
       const ph = digits(q.phone); if (!ph) return { ok: false, err: 'Telefon nömrəsini düzgün yaz, məsələn: 050 123 45 67' };
