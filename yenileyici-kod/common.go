@@ -1,0 +1,652 @@
+// DataX Advisory yeniləyicisi (Windows proqramı).
+// İki rejim:
+//  1. Chrome-un "native messaging" köməkçisi: DataX əlavəsi özü işə salır və yenilik soruşur (chrome-extension://... arqumenti ilə).
+//  2. Quraşdırıcı / əl ilə yoxlama: -install, -register, -check.
+//
+// Portallara heç nə göndərmir: yalnız GitHub-dan imzalı versiyanı yükləyir və DataX qovluğuna yazır.
+package main
+
+import (
+	"archive/zip"
+	"bytes"
+	"crypto"
+	"crypto/rsa"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"math/big"
+	"net/http"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+	"unicode/utf16"
+)
+
+const HostVer = "1"
+const HostName = "az.datax.yenileyici"
+const TaskName = "DataX Advisory yenileme"
+
+var appDir string
+
+func init() {
+	if d := os.Getenv("DX_APPDIR"); d != "" { // testlər üçün
+		appDir = d
+	} else {
+		appDir = filepath.Join(os.Getenv("LOCALAPPDATA"), "DataXAdvisory")
+	}
+}
+
+// ---------------- Jurnal ----------------
+var logEcho io.Writer // quraşdırmada ekrana da yazılır
+
+func logf(format string, a ...any) {
+	msg := fmt.Sprintf(format, a...)
+	if logEcho != nil {
+		fmt.Fprintln(logEcho, msg)
+	}
+	_ = os.MkdirAll(appDir, 0o755)
+	f := filepath.Join(appDir, "yenileme.log")
+	if st, err := os.Stat(f); err == nil && st.Size() > 200*1024 {
+		if b, err := os.ReadFile(f); err == nil {
+			lines := strings.Split(string(b), "\n")
+			if len(lines) > 300 {
+				lines = lines[len(lines)-300:]
+			}
+			_ = os.WriteFile(f, []byte(strings.Join(lines, "\n")), 0o644)
+		}
+	}
+	if fh, err := os.OpenFile(f, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644); err == nil {
+		fmt.Fprintf(fh, "%s  [exe] %s\r\n", time.Now().Format("2006-01-02 15:04:05"), msg)
+		fh.Close()
+	}
+}
+
+// ---------------- Köməkçilər ----------------
+func stripBOM(b []byte) []byte { return bytes.TrimPrefix(b, []byte{0xEF, 0xBB, 0xBF}) }
+
+func readJSON(path string, v any) error {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(stripBOM(b), v)
+}
+
+func exists(p string) bool { _, err := os.Stat(p); return err == nil }
+
+// "1.90" → [1 90]; müqayisə PowerShell [version] kimi
+func parseVer(s string) []int {
+	var out []int
+	for _, p := range strings.Split(strings.TrimSpace(s), ".") {
+		n, err := strconv.Atoi(p)
+		if err != nil {
+			return []int{0}
+		}
+		out = append(out, n)
+	}
+	return out
+}
+func cmpVer(a, b string) int {
+	x, y := parseVer(a), parseVer(b)
+	for i := 0; i < len(x) || i < len(y); i++ {
+		var p, q int
+		if i < len(x) {
+			p = x[i]
+		}
+		if i < len(y) {
+			q = y[i]
+		}
+		if p != q {
+			if p < q {
+				return -1
+			}
+			return 1
+		}
+	}
+	return 0
+}
+
+func manifestInfo(dir string) (name, ver string) {
+	var m struct{ Name, Version string }
+	if err := readJSON(filepath.Join(dir, "manifest.json"), &m); err != nil {
+		return "", ""
+	}
+	return m.Name, m.Version
+}
+
+func sha256File(p string) string {
+	b, err := os.ReadFile(p)
+	if err != nil {
+		return ""
+	}
+	h := sha256.Sum256(b)
+	return hex.EncodeToString(h[:])
+}
+
+// Chrome "Load unpacked" əlavəsinin kimliyi qovluq ünvanından hesablanır (Windows: UTF-16 baytları, disk hərfi böyük)
+func chromeIDForPath(p string) string {
+	if len(p) >= 2 && p[1] == ':' && p[0] >= 'a' && p[0] <= 'z' {
+		p = strings.ToUpper(p[:1]) + p[1:]
+	}
+	var raw []byte
+	if os.PathSeparator == '\\' {
+		u := utf16.Encode([]rune(p))
+		raw = make([]byte, len(u)*2)
+		for i, c := range u {
+			raw[2*i], raw[2*i+1] = byte(c), byte(c>>8)
+		}
+	} else {
+		raw = []byte(p)
+	}
+	h := sha256.Sum256(raw)
+	id := make([]byte, 32)
+	for i := 0; i < 16; i++ {
+		id[2*i], id[2*i+1] = 'a'+h[i]>>4, 'a'+h[i]&15
+	}
+	return string(id)
+}
+
+// ---------------- Ayarlar ----------------
+type Config struct {
+	raw       map[string]any
+	UpdateURL string
+	N, E      string
+	Kanal     string
+	ExtDir    string
+}
+
+func loadConfig() (*Config, error) {
+	var raw map[string]any
+	if err := readJSON(filepath.Join(appDir, "ayarlar.json"), &raw); err != nil {
+		return nil, fmt.Errorf("ayarlar.json oxunmadı: %v", err)
+	}
+	c := &Config{raw: raw}
+	c.UpdateURL, _ = raw["updateUrl"].(string)
+	c.Kanal, _ = raw["kanal"].(string)
+	c.ExtDir, _ = raw["extDir"].(string)
+	if pk, ok := raw["publicKey"].(map[string]any); ok {
+		c.N, _ = pk["n"].(string)
+		c.E, _ = pk["e"].(string)
+	}
+	if c.UpdateURL == "" || c.N == "" {
+		return nil, errors.New("ayarlar.json natamamdır")
+	}
+	return c, nil
+}
+
+func (c *Config) save() error {
+	if c.ExtDir != "" {
+		c.raw["extDir"] = c.ExtDir
+	}
+	b, _ := json.MarshalIndent(c.raw, "", "  ")
+	return os.WriteFile(filepath.Join(appDir, "ayarlar.json"), b, 0o644)
+}
+
+func (c *Config) test() bool { return strings.EqualFold(c.Kanal, "test") }
+
+// DataX-in qovluğu: ayarlarda yazılan, Chrome-un yüklədiyi və ya adi yer
+func (c *Config) extDir() string {
+	def := filepath.Join(appDir, "extension")
+	if c.ExtDir != "" && exists(filepath.Join(c.ExtDir, "manifest.json")) {
+		return c.ExtDir
+	}
+	if exists(filepath.Join(def, "manifest.json")) {
+		return def
+	}
+	if found := findChromeDataX(); len(found) > 0 {
+		return found[0].Path
+	}
+	return def
+}
+
+// ---------------- Chrome ayarlarından DataX-in tapılması ----------------
+type chromeExt struct {
+	ID, Path, Ver string
+}
+
+func chromeUserData() string {
+	if d := os.Getenv("DX_CHROMEDATA"); d != "" {
+		return d
+	}
+	return filepath.Join(os.Getenv("LOCALAPPDATA"), "Google", "Chrome", "User Data")
+}
+
+func findChromeDataX() []chromeExt {
+	root := chromeUserData()
+	ents, err := os.ReadDir(root)
+	if err != nil {
+		return nil
+	}
+	seen := map[string]bool{}
+	var out []chromeExt
+	for _, e := range ents {
+		if !e.IsDir() {
+			continue
+		}
+		for _, pf := range []string{"Secure Preferences", "Preferences"} {
+			var pref struct {
+				Extensions struct {
+					Settings map[string]struct {
+						Path string `json:"path"`
+					} `json:"settings"`
+				} `json:"extensions"`
+			}
+			if readJSON(filepath.Join(root, e.Name(), pf), &pref) != nil {
+				continue
+			}
+			for id, s := range pref.Extensions.Settings {
+				if s.Path == "" || !filepath.IsAbs(s.Path) || seen[id+"|"+s.Path] {
+					continue
+				}
+				name, ver := manifestInfo(s.Path)
+				if strings.HasPrefix(name, "DataX") {
+					seen[id+"|"+s.Path] = true
+					out = append(out, chromeExt{id, s.Path, ver})
+				}
+			}
+		}
+	}
+	sort.SliceStable(out, func(i, j int) bool { return cmpVer(out[i].Ver, out[j].Ver) > 0 })
+	return out
+}
+
+// ---------------- Native messaging köməkçisinin qeydiyyatı ----------------
+func hostJSONPath() string { return filepath.Join(appDir, HostName+".json") }
+
+func registerHost(extDir string) ([]string, error) {
+	exe := filepath.Join(appDir, "datax-yenileyici.exe")
+	ids := map[string]bool{chromeIDForPath(extDir): true}
+	for _, x := range findChromeDataX() {
+		ids[x.ID] = true
+	}
+	var old struct {
+		Origins []string `json:"allowed_origins"`
+	}
+	if readJSON(hostJSONPath(), &old) == nil {
+		for _, o := range old.Origins {
+			if m := regexp.MustCompile(`^chrome-extension://([a-p]{32})/$`).FindStringSubmatch(o); m != nil {
+				ids[m[1]] = true
+			}
+		}
+	}
+	var list []string
+	for id := range ids {
+		list = append(list, "chrome-extension://"+id+"/")
+	}
+	sort.Strings(list)
+	h := map[string]any{"name": HostName, "description": "DataX Advisory yeniləyicisi", "path": exe, "type": "stdio", "allowed_origins": list}
+	b, _ := json.MarshalIndent(h, "", "  ")
+	if err := os.WriteFile(hostJSONPath(), b, 0o644); err != nil {
+		return nil, err
+	}
+	if err := regSetHost(hostJSONPath()); err != nil {
+		return nil, fmt.Errorf("reyestr: %v", err)
+	}
+	return list, nil
+}
+
+// ---------------- Şəbəkə ----------------
+var client = &http.Client{Timeout: 60 * time.Second}
+
+func httpGet(url string, hdr map[string]string) ([]byte, int, error) {
+	req, err := http.NewRequest("GET", url, nil)
+	if err != nil {
+		return nil, 0, err
+	}
+	req.Header.Set("User-Agent", "DataX-yenileyici")
+	req.Header.Set("Cache-Control", "no-cache")
+	for k, v := range hdr {
+		req.Header.Set(k, v)
+	}
+	r, err := client.Do(req)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer r.Body.Close()
+	b, err := io.ReadAll(r.Body)
+	if r.StatusCode != 200 {
+		return b, r.StatusCode, fmt.Errorf("HTTP %d", r.StatusCode)
+	}
+	return b, 200, err
+}
+
+type verInfo struct {
+	Version string `json:"version"`
+	File    string `json:"file"`
+	Sha256  string `json:"sha256"`
+	Sig     string `json:"sig"`
+}
+
+func b64u(s string) ([]byte, error) {
+	return base64.RawURLEncoding.DecodeString(strings.TrimRight(s, "="))
+}
+
+func verifySig(c *Config, text, sig string) bool {
+	nb, err1 := b64u(c.N)
+	eb, err2 := b64u(c.E)
+	sb, err3 := b64u(sig)
+	if err1 != nil || err2 != nil || err3 != nil {
+		return false
+	}
+	pub := &rsa.PublicKey{N: new(big.Int).SetBytes(nb), E: int(new(big.Int).SetBytes(eb).Int64())}
+	h := sha256.Sum256([]byte(text))
+	return rsa.VerifyPKCS1v15(pub, crypto.SHA256, h[:], sb) == nil
+}
+
+// Test kanalında: GitHub-dan son dəyişikliyin SHA-sı — raw ".../main/..." keşi (5 dəq.) yeniliyi gecikdirməsin
+func sourceBase(c *Config) string {
+	base := strings.TrimRight(c.UpdateURL, "/")
+	if !c.test() {
+		return base
+	}
+	m := regexp.MustCompile(`^https://raw\.githubusercontent\.com/([^/]+)/([^/]+)/([^/]+)$`).FindStringSubmatch(base)
+	if m == nil {
+		return base
+	}
+	b, _, err := httpGet("https://api.github.com/repos/"+m[1]+"/"+m[2]+"/commits/"+m[3], map[string]string{"Accept": "application/vnd.github.sha"})
+	sha := strings.TrimSpace(string(b))
+	if err == nil && regexp.MustCompile(`^[0-9a-f]{40}$`).MatchString(sha) {
+		return "https://raw.githubusercontent.com/" + m[1] + "/" + m[2] + "/" + sha
+	}
+	return base
+}
+
+// ---------------- Yeniləmə ----------------
+type Result struct {
+	Ok      bool   `json:"ok"`
+	Host    string `json:"host"`
+	Cur     string `json:"cur,omitempty"`
+	Latest  string `json:"latest,omitempty"`
+	Updated bool   `json:"updated"`
+	Busy    bool   `json:"busy,omitempty"`
+	Kanal   string `json:"kanal,omitempty"`
+	Netice  string `json:"netice,omitempty"`
+	Error   string `json:"error,omitempty"`
+}
+
+func lock() (func(), bool) {
+	_ = os.MkdirAll(appDir, 0o755)
+	p := filepath.Join(appDir, "yenile.lock")
+	if st, err := os.Stat(p); err == nil && time.Since(st.ModTime()) > 10*time.Minute {
+		_ = os.Remove(p)
+	}
+	f, err := os.OpenFile(p, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+	if err != nil {
+		return nil, false
+	}
+	f.Close()
+	return func() { _ = os.Remove(p) }, true
+}
+
+func checkUpdate() Result {
+	res := Result{Host: HostVer}
+	c, err := loadConfig()
+	if err != nil {
+		res.Error = err.Error()
+		return res
+	}
+	res.Kanal = map[bool]string{true: "test", false: "stable"}[c.test()]
+	unlock, ok := lock()
+	if !ok {
+		res.Ok, res.Busy, res.Netice = true, true, "başqa yoxlama gedir"
+		return res
+	}
+	defer unlock()
+	ext := c.extDir()
+	_, cur := manifestInfo(ext)
+	res.Cur = cur
+	defer func() { heartbeat(ext, res) }()
+
+	src := sourceBase(c)
+	t := strconv.FormatInt(time.Now().UnixNano(), 10)
+	get := func(name string) (*verInfo, error) {
+		b, _, err := httpGet(src+"/"+name+"?t="+t, nil)
+		if err != nil {
+			return nil, err
+		}
+		var v verInfo
+		if err := json.Unmarshal(stripBOM(b), &v); err != nil {
+			return nil, err
+		}
+		return &v, nil
+	}
+	vj, err := get("version.json")
+	if err != nil {
+		res.Error = "yenilik yoxlanmadı: " + err.Error()
+		return res
+	}
+	if c.test() {
+		if tj, err := get("test.json"); err == nil && cmpVer(tj.Version, vj.Version) > 0 {
+			vj = tj
+		}
+	}
+	res.Latest = vj.Version
+	if cur != "" && cmpVer(vj.Version, cur) <= 0 {
+		res.Ok, res.Netice = true, "ən son versiya ("+cur+")"
+		writeChannelMark(ext, c)
+		return res
+	}
+	if !regexp.MustCompile(`^[A-Za-z0-9._-]+\.zip$`).MatchString(vj.File) {
+		res.Error = "version.json-da fayl adı düzgün deyil"
+		return res
+	}
+	if !verifySig(c, "DATAX|"+vj.Version+"|"+vj.File+"|"+vj.Sha256, vj.Sig) {
+		res.Error = "imza düzgün deyil: yenilik rədd edildi"
+		return res
+	}
+	zb, _, err := httpGet(src+"/"+vj.File, nil)
+	if err != nil {
+		res.Error = "fayl yüklənmədi: " + err.Error()
+		return res
+	}
+	h := sha256.Sum256(zb)
+	if hex.EncodeToString(h[:]) != strings.ToLower(vj.Sha256) {
+		res.Error = "faylın yoxlama cəmi uyğun deyil: yenilik rədd edildi"
+		return res
+	}
+	v, err := installZip(zb, ext, vj.Version)
+	if err != nil {
+		res.Error = err.Error()
+		logf("Yeniləmə alınmadı (%s → %s): %v", cur, vj.Version, err)
+		return res
+	}
+	writeChannelMark(ext, c)
+	selfUpdate(ext)
+	res.Ok, res.Updated, res.Netice = true, true, "yeniləndi "+cur+" -> "+v
+	logf("Yeniləndi: %s -> %s (%s kanalı)", cur, v, res.Kanal)
+	return res
+}
+
+func writeChannelMark(ext string, c *Config) {
+	f := filepath.Join(ext, "kanal.json")
+	if c.test() {
+		_ = os.WriteFile(f, []byte(`{"kanal":"test"}`), 0o644)
+	} else if exists(f) {
+		_ = os.Remove(f)
+	}
+}
+
+func heartbeat(ext string, r Result) {
+	if !exists(filepath.Join(ext, "manifest.json")) {
+		return
+	}
+	net := r.Netice
+	if r.Error != "" {
+		net = "xəta: " + r.Error
+	}
+	yer := "AppData"
+	if !strings.HasPrefix(strings.ToLower(ext), strings.ToLower(appDir)) {
+		yer = "xüsusi qovluq"
+	}
+	b, _ := json.Marshal(map[string]string{"son": time.Now().Format("2006-01-02 15:04"), "netice": net, "yer": yer, "usul": "exe"})
+	_ = os.WriteFile(filepath.Join(ext, "yenileyici.json"), b, 0o644)
+}
+
+// Zip-dəki versiyanı DataX qovluğuna yazır. Əvvəl hamısı yanındakı müvəqqəti qovluğa yazılır və yoxlanılır,
+// sonra fayllar bir-bir dəyişdirilir; bir fayl belə yazılmasa, köhnə fayllar geri qaytarılır (DataX yarımçıq qalmır).
+// manifest.json ən sonda yazılır — DataX yeniliyi bundan bilir.
+func installZip(zb []byte, ext, expect string) (string, error) {
+	zr, err := zip.NewReader(bytes.NewReader(zb), int64(len(zb)))
+	if err != nil {
+		return "", fmt.Errorf("zip açılmadı: %v", err)
+	}
+	files := map[string][]byte{}
+	for _, f := range zr.File {
+		if f.FileInfo().IsDir() {
+			continue
+		}
+		name := filepath.FromSlash(f.Name)
+		if strings.Contains(f.Name, "..") || filepath.IsAbs(name) || strings.HasPrefix(f.Name, "/") {
+			return "", fmt.Errorf("zip-də icazəsiz ad: %s", f.Name)
+		}
+		rc, err := f.Open()
+		if err != nil {
+			return "", err
+		}
+		b, err := io.ReadAll(rc)
+		rc.Close()
+		if err != nil {
+			return "", fmt.Errorf("zip oxunmadı (%s): %v", f.Name, err)
+		}
+		files[name] = b
+	}
+	man, ok := files["manifest.json"]
+	if !ok {
+		return "", errors.New("zip-də manifest.json yoxdur")
+	}
+	var mj struct{ Version string }
+	_ = json.Unmarshal(stripBOM(man), &mj)
+	if expect != "" && mj.Version != expect {
+		return "", fmt.Errorf("zip içindəki versiya (%s) gözlənilən (%s) deyil", mj.Version, expect)
+	}
+	if err := os.MkdirAll(ext, 0o755); err != nil {
+		return "", err
+	}
+	stage := strings.TrimRight(ext, `\/`) + ".dxyeni"
+	_ = os.RemoveAll(stage)
+	defer os.RemoveAll(stage)
+	names := make([]string, 0, len(files))
+	for n := range files {
+		if n != "manifest.json" {
+			names = append(names, n)
+		}
+	}
+	sort.Strings(names)
+	names = append(names, "manifest.json")
+	// 1) müvəqqəti qovluğa yaz və yoxla
+	var bad []string
+	for _, n := range names {
+		p := filepath.Join(stage, n)
+		_ = os.MkdirAll(filepath.Dir(p), 0o755)
+		if err := os.WriteFile(p, files[n], 0o644); err != nil {
+			bad = append(bad, n+": "+shortErr(err))
+			continue
+		}
+		if b, err := os.ReadFile(p); err != nil || !bytes.Equal(b, files[n]) {
+			bad = append(bad, n+": yazılan fayl oxunmadı və ya fərqlidir")
+		}
+	}
+	if len(bad) > 0 {
+		return "", fmt.Errorf("%d fayl yazılmadı (antivirus mane ola bilər): %s", len(bad), strings.Join(first(bad, 3), "; "))
+	}
+	// 2) fayl-fayl dəyiş, köhnələri .dxold kimi saxla
+	type moved struct{ dst, old string }
+	var done []moved
+	rollback := func() {
+		for i := len(done) - 1; i >= 0; i-- {
+			_ = os.Remove(done[i].dst)
+			if done[i].old != "" {
+				_ = os.Rename(done[i].old, done[i].dst)
+			}
+		}
+	}
+	for _, n := range names {
+		src, dst := filepath.Join(stage, n), filepath.Join(ext, n)
+		if old, err := os.ReadFile(dst); err == nil && bytes.Equal(old, files[n]) {
+			continue // dəyişməyib
+		}
+		_ = os.MkdirAll(filepath.Dir(dst), 0o755)
+		m := moved{dst: dst}
+		if exists(dst) {
+			m.old = dst + ".dxold"
+			_ = os.Remove(m.old)
+			if err := os.Rename(dst, m.old); err != nil {
+				rollback()
+				return "", fmt.Errorf("%s dəyişdirilmədi: %s", n, shortErr(err))
+			}
+		}
+		if err := os.Rename(src, dst); err != nil {
+			if m.old != "" {
+				_ = os.Rename(m.old, dst)
+			}
+			rollback()
+			return "", fmt.Errorf("%s yazılmadı: %s", n, shortErr(err))
+		}
+		done = append(done, m)
+	}
+	// 3) yoxla: hər fayl yerindədir və eynidir
+	for _, n := range names {
+		if b, err := os.ReadFile(filepath.Join(ext, n)); err != nil || !bytes.Equal(b, files[n]) {
+			rollback()
+			return "", fmt.Errorf("yazılandan sonra %s yoxa çıxdı və ya dəyişdi (antivirus?) — köhnə versiya saxlanıldı", n)
+		}
+	}
+	for _, m := range done {
+		if m.old != "" {
+			_ = os.Remove(m.old)
+		}
+	}
+	return mj.Version, nil
+}
+
+func first(a []string, n int) []string {
+	if len(a) > n {
+		return append(a[:n:n], fmt.Sprintf("və daha %d", len(a)-n))
+	}
+	return a
+}
+
+func shortErr(err error) string {
+	s := err.Error()
+	if i := strings.LastIndex(s, ": "); i >= 0 && i+2 < len(s) {
+		s = s[i+2:]
+	}
+	return s
+}
+
+// DataX versiyası ilə gələn yeni proqramı yerinə qoyur (işləyən faylın adı dəyişdirilir, sonra silinir)
+func selfUpdate(ext string) {
+	newExe := filepath.Join(ext, "yenileyici", "datax-yenileyici.exe")
+	cur := filepath.Join(appDir, "datax-yenileyici.exe")
+	if !exists(newExe) || !exists(cur) || sha256File(newExe) == sha256File(cur) {
+		return
+	}
+	old := cur + ".old"
+	_ = os.Remove(old)
+	if err := os.Rename(cur, old); err != nil {
+		logf("Yeniləyici özünü yeniləmədi: %v", err)
+		return
+	}
+	if err := copyFile(newExe, cur); err != nil {
+		_ = os.Rename(old, cur)
+		logf("Yeniləyici özünü yeniləmədi: %v", err)
+		return
+	}
+	logf("Yeniləyici proqram yeniləndi.")
+}
+
+func copyFile(src, dst string) error {
+	b, err := os.ReadFile(src)
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(dst, b, 0o755)
+}
