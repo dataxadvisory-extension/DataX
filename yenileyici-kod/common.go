@@ -30,7 +30,7 @@ import (
 	"unicode/utf16"
 )
 
-const HostVer = "1"
+const HostVer = "2"
 const HostName = "az.datax.yenileyici"
 const TaskName = "DataX Advisory yenileme"
 
@@ -341,22 +341,62 @@ func verifySig(c *Config, text, sig string) bool {
 	return rsa.VerifyPKCS1v15(pub, crypto.SHA256, h[:], sb) == nil
 }
 
-// Test kanalında: GitHub-dan son dəyişikliyin SHA-sı — raw ".../main/..." keşi (5 dəq.) yeniliyi gecikdirməsin
-func sourceBase(c *Config) string {
+// Hər iki kanalda: GitHub-dan son dəyişikliyin SHA-sı — raw ".../main/..." keşi (5 dəq.) yeniliyi gecikdirməsin.
+// ETag ilə soruşulur: dəyişiklik yoxdursa GitHub 304 qaytarır və bu, saatlıq limitə sayılmır (hər dəqiqə yoxlamaq olar).
+func sourceBase(c *Config) (string, string) {
 	base := strings.TrimRight(c.UpdateURL, "/")
-	if !c.test() {
-		return base
-	}
 	m := regexp.MustCompile(`^https://raw\.githubusercontent\.com/([^/]+)/([^/]+)/([^/]+)$`).FindStringSubmatch(base)
 	if m == nil {
-		return base
+		return base, ""
 	}
-	b, _, err := httpGet("https://api.github.com/repos/"+m[1]+"/"+m[2]+"/commits/"+m[3], map[string]string{"Accept": "application/vnd.github.sha"})
-	sha := strings.TrimSpace(string(b))
-	if err == nil && regexp.MustCompile(`^[0-9a-f]{40}$`).MatchString(sha) {
-		return "https://raw.githubusercontent.com/" + m[1] + "/" + m[2] + "/" + sha
+	// GitHub limiti dolubsa (eyni ofisdə çox kompüter), limit yenilənənə qədər birbaşa raw ünvanından oxunur
+	wait := filepath.Join(appDir, "gh-gozle.txt")
+	if b, err := os.ReadFile(wait); err == nil {
+		if t, err := strconv.ParseInt(strings.TrimSpace(string(b)), 10, 64); err == nil && time.Now().Unix() < t {
+			return base, ""
+		}
 	}
-	return base
+	cache := filepath.Join(appDir, "gh-sha.txt") // 1-ci sətir ETag, 2-ci sətir SHA
+	var etag, oldSha string
+	if b, err := os.ReadFile(cache); err == nil {
+		l := strings.SplitN(strings.TrimSpace(string(b)), "\n", 2)
+		if len(l) == 2 {
+			etag, oldSha = strings.TrimSpace(l[0]), strings.TrimSpace(l[1])
+		}
+	}
+	hdr := map[string]string{"Accept": "application/vnd.github.sha"}
+	if etag != "" && oldSha != "" {
+		hdr["If-None-Match"] = etag
+	}
+	req, _ := http.NewRequest("GET", "https://api.github.com/repos/"+m[1]+"/"+m[2]+"/commits/"+m[3], nil)
+	req.Header.Set("User-Agent", "DataX-yenileyici")
+	for k, v := range hdr {
+		req.Header.Set(k, v)
+	}
+	sha := ""
+	if r, err := client.Do(req); err == nil {
+		body, _ := io.ReadAll(r.Body)
+		r.Body.Close()
+		switch r.StatusCode {
+		case 304:
+			sha = oldSha
+		case 403, 429:
+			t := time.Now().Add(15 * time.Minute).Unix()
+			if rs, err := strconv.ParseInt(r.Header.Get("X-RateLimit-Reset"), 10, 64); err == nil && rs > time.Now().Unix() && rs < t+3600 {
+				t = rs
+			}
+			_ = os.WriteFile(wait, []byte(strconv.FormatInt(t, 10)), 0o644)
+		case 200:
+			sha = strings.TrimSpace(string(body))
+			if et := r.Header.Get("ETag"); et != "" && regexp.MustCompile(`^[0-9a-f]{40}$`).MatchString(sha) {
+				_ = os.WriteFile(cache, []byte(et+"\n"+sha), 0o644)
+			}
+		}
+	}
+	if regexp.MustCompile(`^[0-9a-f]{40}$`).MatchString(sha) {
+		return "https://raw.githubusercontent.com/" + m[1] + "/" + m[2] + "/" + sha, sha
+	}
+	return base, ""
 }
 
 // ---------------- Yeniləmə ----------------
@@ -405,7 +445,16 @@ func checkUpdate() Result {
 	res.Cur = cur
 	defer func() { heartbeat(ext, res) }()
 
-	src := sourceBase(c)
+	src, sha := sourceBase(c)
+	// Bu SHA ilə artıq yoxlanılıb və DataX ən son versiyadadırsa, heç nə yükləmə (hər dəqiqəlik yoxlama yüngül olsun)
+	okFile := filepath.Join(appDir, "son-yoxlama.txt")
+	mark := sha + "|" + cur + "|" + res.Kanal
+	if sha != "" {
+		if b, err := os.ReadFile(okFile); err == nil && strings.TrimSpace(string(b)) == mark {
+			res.Ok, res.Latest, res.Netice = true, cur, "ən son versiya ("+cur+")"
+			return res
+		}
+	}
 	t := strconv.FormatInt(time.Now().UnixNano(), 10)
 	get := func(name string) (*verInfo, error) {
 		b, _, err := httpGet(src+"/"+name+"?t="+t, nil)
@@ -432,6 +481,9 @@ func checkUpdate() Result {
 	if cur != "" && cmpVer(vj.Version, cur) <= 0 {
 		res.Ok, res.Netice = true, "ən son versiya ("+cur+")"
 		writeChannelMark(ext, c)
+		if sha != "" {
+			_ = os.WriteFile(okFile, []byte(mark), 0o644)
+		}
 		return res
 	}
 	if !regexp.MustCompile(`^[A-Za-z0-9._-]+\.zip$`).MatchString(vj.File) {
