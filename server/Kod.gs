@@ -64,6 +64,9 @@ function handle(q) {
       let i = find(r => digits(r[C.phone]) === ph);
       if (i < 0) {
         if (/^x/i.test(String(setting('Yeni qeydiyyat açıqdır', 'Bəli')))) return { ok: false, err: 'Yeni qeydiyyat hazırda bağlıdır. Əlaqə: ' + contact };
+        const regPw = String(setting('Qeydiyyat parolu', '')).trim();
+        if (regPw && String(q.pw || '').trim() !== regPw) return { ok: false, need: 'pw', err: 'Giriş parolu düzgün deyil. Parolu DataX satıcısından alın: ' + contact };
+        if (!String(q.name || '').trim()) return { ok: false, err: 'Adınızı və soyadınızı yazın.' };
         const j = find(r => String(r[C.dev]).trim() === dev);
         if (j >= 0) return { ok: false, err: 'Bu kompüter artıq ' + pretty(digits(rows[j][C.phone])) + ' nömrəsi ilə qeydiyyatdadır. Həmin nömrə ilə daxil ol və ya əlaqə saxla: ' + contact };
         const days = Number(setting('Sınaq günləri', 7)) || 7, until = new Date(now.getTime() + days * 864e5);
