@@ -229,6 +229,9 @@ func install(src string) int {
 		return 1
 	}
 	logf("Yeniləyici qeydiyyata alındı (%d kimlik).", len(list))
+	if removeOldTask() {
+		logf("Köhnə yeniləmə tapşırığı (PowerShell/wscript) silindi — yeniləmələri bu proqram edir.")
+	}
 	if r := checkUpdate(); r.Error != "" {
 		logf("Quraşdırma: yenilik yoxlanmadı: %s", r.Error)
 	}
