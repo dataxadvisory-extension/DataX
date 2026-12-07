@@ -329,16 +329,25 @@ func b64u(s string) ([]byte, error) {
 	return base64.RawURLEncoding.DecodeString(strings.TrimRight(s, "="))
 }
 
-func verifySig(c *Config, text, sig string) bool {
-	nb, err1 := b64u(c.N)
-	eb, err2 := b64u(c.E)
+// Yeni (2-ci) açıq açar — köhnə gizli açar sızdığı üçün dəyişdirildi (2026-12-07).
+// Keçid dövründə həm ayarlar.json-dakı, həm bu açar qəbul olunur; növbəti mərhələdə köhnəsi çıxarılacaq.
+const newKeyN = "s5jMbxX0-zpYWH0gKszBxlCuhqVbt_QWUqOve18CjE4Z3BWnMnEXv9YXqBqmFXLLBAmNs2HPlFBAs6WLcih_emKYQPBGpCE2f9JjAg4NxtvhS5Kz5OkDSrp8-bdb15jTtcJ1euIy6advHhuu3vUiz32y8VWNGt_z-QkeYS5sZyx5cdS_TwRlMMcRJ4gshptc2keacEMc2CYGO2sjO4_4aibqnzEX80GrUX3gs2TN0wHwnw1An8FWeROe_rIv136v45L-PWetxkResaJZpXPI16DuusR_OsLiUPJI_bWM2ZgTwSBiVWhiTmVZyV0e9T7y_o74lEZbGFBgRTzNk2RIOw"
+const newKeyE = "AQAB"
+
+func verifyWith(n, e, text, sig string) bool {
+	nb, err1 := b64u(n)
+	eb, err2 := b64u(e)
 	sb, err3 := b64u(sig)
-	if err1 != nil || err2 != nil || err3 != nil {
+	if err1 != nil || err2 != nil || err3 != nil || len(nb) == 0 {
 		return false
 	}
 	pub := &rsa.PublicKey{N: new(big.Int).SetBytes(nb), E: int(new(big.Int).SetBytes(eb).Int64())}
 	h := sha256.Sum256([]byte(text))
 	return rsa.VerifyPKCS1v15(pub, crypto.SHA256, h[:], sb) == nil
+}
+
+func verifySig(c *Config, text, sig string) bool {
+	return verifyWith(newKeyN, newKeyE, text, sig) || verifyWith(c.N, c.E, text, sig)
 }
 
 // Hər iki kanalda: GitHub-dan son dəyişikliyin SHA-sı — raw ".../main/..." keşi (5 dəq.) yeniliyi gecikdirməsin.
