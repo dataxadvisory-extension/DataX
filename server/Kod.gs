@@ -32,7 +32,7 @@ function newCode(rows) {
   for (;;) { let c = ''; for (let i = 0; i < 6; i++) c += A.charAt(Math.floor(Math.random() * A.length)); if (!have.has(c)) return c; }
 }
 const out = o => ContentService.createTextOutput(JSON.stringify(o)).setMimeType(ContentService.MimeType.JSON);
-function doGet() { return out({ ok: true, srv: 'DataX', t: new Date().toISOString() }); }
+function doGet() { let acar; try { acar = b64u(Utilities.computeRsaSha256Signature('DATAX-ACAR-TEST', PRIV, Utilities.Charset.UTF_8)).slice(0, 10); } catch (x) { acar = 'XƏTA: ' + x.message; } return out({ ok: true, srv: 'DataX', acar, t: new Date().toISOString() }); }
 function doPost(e) { let q = {}; try { q = JSON.parse(e.postData.contents || '{}'); } catch (x) {} try { return out(handle(q)); } catch (x) { return out({ ok: false, err: 'Server xətası: ' + x.message }); } }
 
 function handle(q) {
