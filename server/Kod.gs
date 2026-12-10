@@ -148,3 +148,18 @@ function uzatSecilen(mo) {
 }
 function uzat1Ay() { uzatSecilen(1); }
 function uzat1Il() { uzatSecilen(12); }
+
+// «Son gün» vərəqi: İstifadə-dən son 24 saatın əməliyyatları (düstur özü yenilənir). Bir dəfə işə salınır.
+// Cədvəlin dili türkcədir, ona görə düsturda ayırıcı «;»-dir.
+function sonGunQur() {
+  const ss = SpreadsheetApp.getActive(); let s = ss.getSheetByName('Son gün'); if (!s) s = ss.insertSheet('Son gün');
+  s.clear();
+  s.getRange('A1:E1').setValues([['Tarix', 'Telefon', 'Ad / şirkət', 'Funksiya', 'Neçə dəfə']]);
+  s.getRange('G1:H1').setValues([['Müştəri (son 24 saat)', 'Cəmi işləmə']]);
+  s.getRange('A2').setFormula(`=IFERROR(SORT(FILTER('İstifadə'!A2:E; 'İstifadə'!A2:A >= NOW() - 1); 1; FALSE); "Son 24 saatda əməliyyat yoxdur")`);
+  s.getRange('G2').setFormula(`=IFERROR(QUERY(FILTER('İstifadə'!A2:E; 'İstifadə'!A2:A >= NOW() - 1); "select Col3, sum(Col5) group by Col3 order by sum(Col5) desc label sum(Col5) ''"; 0); "")`);
+  s.getRange('A1:E1').setFontWeight('bold').setBackground('#0d2229').setFontColor('#ffffff');
+  s.getRange('G1:H1').setFontWeight('bold').setBackground('#0d2229').setFontColor('#ffffff');
+  s.getRange('A2:A').setNumberFormat('dd.MM.yyyy HH:mm'); s.getRange('B2:B').setNumberFormat('@');
+  s.setFrozenRows(1); s.setColumnWidth(1, 130); s.setColumnWidth(2, 140); s.setColumnWidth(3, 180); s.setColumnWidth(4, 110); s.setColumnWidth(5, 80); s.setColumnWidth(6, 30); s.setColumnWidth(7, 190); s.setColumnWidth(8, 100);
+}
