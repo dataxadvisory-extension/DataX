@@ -49,13 +49,17 @@ function handle(q) {
       return { ok: true, status: stop ? 'dayandirilib' : 'aktiv', until, plan: String(r[C.plan] || ''), name: String(r[C.name] || ''), phone: pretty(digits(r[C.phone])), code: String(r[C.code] || ''), contact,
         key: !stop && until ? sign(dev, String(r[C.name] || ''), until) : '' };
     };
-    const EXTRA = ['Yeniləyici (son işləmə)', 'Son istifadə'];   // L, M sütunları
-    try { const h = s.getRange(1, 1, 1, NC + 2).getValues()[0]; if (h[C.seen] !== HEAD[C.seen] || h[NC] !== EXTRA[0] || h[NC + 1] !== EXTRA[1]) { s.getRange(1, C.seen + 1).setValue(HEAD[C.seen]); s.getRange(1, NC + 1, 1, 2).setValues([EXTRA]).setFontWeight('bold').setBackground('#0d2229').setFontColor('#ffffff'); } } catch (x) {}
+    const EXTRA = ['Yeniləyici (son işləmə)', 'Son istifadə', 'Bazada şirkət', 'Onlardan fərdi sahibkar', 'Baza son yeniləmə'];   // L, M, N, O, P sütunları
+    try { const h = s.getRange(1, 1, 1, NC + EXTRA.length).getValues()[0]; if (h[C.seen] !== HEAD[C.seen] || EXTRA.some((t, k) => h[NC + k] !== t)) { s.getRange(1, C.seen + 1).setValue(HEAD[C.seen]); s.getRange(1, NC + 1, 1, EXTRA.length).setValues([EXTRA]).setFontWeight('bold').setBackground('#0d2229').setFontColor('#ffffff'); } } catch (x) {}
     const touch = i => { s.getRange(i + 2, C.seen + 1, 1, 2).setValues([[now, ver]]); if (q.upd != null) s.getRange(i + 2, NC + 1).setValue(String(q.upd).slice(0, 120)); };   // L sütunu: yeniləyicinin son işləməsi
     if (q.a === 'sync') {
       const i = find(r => String(r[C.dev]).trim() === dev);
       if (i < 0) return { ok: false, reason: 'yoxdur', contact };
       touch(i); logUsage(rows[i], q.usage);
+      if (q.baza && typeof q.baza === 'object') {   // N, O, P: DataX Bazadakı şirkətlərin sayı (yalnız say — ad və VÖEN göndərilmir)
+        const b = q.baza, last = +b.last ? new Date(+b.last) : '';
+        s.getRange(i + 2, NC + 3, 1, 3).setValues([[+b.cos || 0, +b.fs || 0, last]]); s.getRange(i + 2, NC + 5).setNumberFormat('dd.MM.yyyy HH:mm');
+      }
       if (q.usage && Object.keys(q.usage).some(k => +q.usage[k] > 0)) s.getRange(i + 2, NC + 2).setValue(now).setNumberFormat('dd.MM.yyyy HH:mm');   // M: müştəri funksiyanı həqiqətən işlədib
       return resp(i);
     }
