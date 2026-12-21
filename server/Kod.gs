@@ -55,7 +55,7 @@ function handle(q) {
     if (q.a === 'sync') {
       const i = find(r => String(r[C.dev]).trim() === dev);
       if (i < 0) return { ok: false, reason: 'yoxdur', contact };
-      touch(i); logUsage(rows[i], q.usage);
+      touch(i); logUsage(rows[i], q.usage); try { logErrs(rows[i], q.errs, ver); } catch (x) {}
       if (q.baza && typeof q.baza === 'object') {   // N, O, P: DataX Bazadakı şirkətlərin sayı (yalnız say — ad və VÖEN göndərilmir)
         const b = q.baza, last = +b.last ? new Date(+b.last) : '';
         s.getRange(i + 2, NC + 3, 1, 3).setValues([[+b.cos || 0, +b.fs || 0, last]]); s.getRange(i + 2, NC + 5).setNumberFormat('dd.MM.yyyy HH:mm');
@@ -102,6 +102,14 @@ function logUsage(r, usage) {
   if (add.length) { u.getRange(u.getLastRow() + 1, 1, add.length, 5).setValues(add); u.getRange(u.getLastRow() - add.length + 1, 1, add.length, 1).setNumberFormat('dd.MM.yyyy HH:mm'); }
 }
 
+function logErrs(r, errs, ver) {   // DataX-in texniki xəta qeydləri (şirkət məlumatı olmadan) — «Xətalar» vərəqi
+  if (!Array.isArray(errs) || !errs.length) return;
+  let u = sh('Xətalar');
+  if (!u) { u = book().insertSheet('Xətalar'); u.getRange(1, 1, 1, 8).setValues([['Vaxt', 'Telefon', 'Ad', 'Versiya', 'Səhifə', 'Yer', 'Xəta', 'Say']]).setFontWeight('bold'); u.setFrozenRows(1); u.setColumnWidth(7, 520); }
+  const now = new Date(), add = errs.slice(0, 15).map(e => [now, "'" + String(r[C.phone] || ''), String(r[C.name] || ''), String((e && e.ver) || ver || '').slice(0, 12),
+    String((e && e.page) || '').slice(0, 30), String((e && e.where) || '').slice(0, 40), (String((e && e.msg) || '') + (e && e.st ? '  @ ' + String(e.st) : '')).slice(0, 300), +(e && e.n) || 1]);
+  u.getRange(u.getLastRow() + 1, 1, add.length, 8).setValues(add); u.getRange(u.getLastRow() - add.length + 1, 1, add.length, 1).setNumberFormat('dd.MM.yyyy HH:mm');
+}
 // Bir dəfə işə salınır: vərəqləri, başlıqları, seçim siyahılarını qurur
 function qurasdir() {
   const b = book(); b.setSpreadsheetTimeZone('Asia/Baku');
