@@ -1,6 +1,6 @@
 // DataX Advisory — lisenziya serveri (Google Sheets + Apps Script)
 // Müştərilər vərəqində: tarixi dəyiş — uzadılır; Status = "dayandırılıb" — dayandırılır.
-const NC = 11;
+const NC = 11, TEAM = NC + 6;   // TEAM: Q sütunu «Komanda» (Rəhbər / Mühasib) — boşdursa, müştəridə Komanda bölməsi görünmür
 const C = { phone: 0, name: 1, plan: 2, until: 3, status: 4, code: 5, dev: 6, seen: 7, ver: 8, reg: 9, note: 10 };
 const HEAD = ['Telefon', 'Ad / şirkət', 'Plan', 'Bitmə tarixi', 'Status', 'Hesab kodu', 'Cihaz ID', 'Son yoxlama (avtomatik)', 'Versiya', 'Qeydiyyat', 'Qeyd'];
 const PRIV = `__PEM__`;   // gizli açar yalnız Google hesabındakı nüsxədədir
@@ -46,11 +46,12 @@ function handle(q) {
     const find = f => { for (let i = 0; i < rows.length; i++) if (f(rows[i])) return i; return -1; };
     const resp = i => {
       const r = rows[i], until = ymd(r[C.until]), stop = /dayand/i.test(String(r[C.status]));
-      return { ok: true, status: stop ? 'dayandirilib' : 'aktiv', until, plan: String(r[C.plan] || ''), name: String(r[C.name] || ''), phone: pretty(digits(r[C.phone])), code: String(r[C.code] || ''), contact,
+      let team = ''; try { team = String(s.getRange(i + 2, TEAM).getValue() || '').trim(); } catch (x) {}
+      return { ok: true, team, status: stop ? 'dayandirilib' : 'aktiv', until, plan: String(r[C.plan] || ''), name: String(r[C.name] || ''), phone: pretty(digits(r[C.phone])), code: String(r[C.code] || ''), contact,
         key: !stop && until ? sign(dev, String(r[C.name] || ''), until) : '' };
     };
-    const EXTRA = ['Yeniləyici (son işləmə)', 'Son istifadə', 'Bazada şirkət', 'Onlardan fərdi sahibkar', 'Baza son yeniləmə'];   // L, M, N, O, P sütunları
-    try { const h = s.getRange(1, 1, 1, NC + EXTRA.length).getValues()[0]; if (h[C.seen] !== HEAD[C.seen] || EXTRA.some((t, k) => h[NC + k] !== t)) { s.getRange(1, C.seen + 1).setValue(HEAD[C.seen]); s.getRange(1, NC + 1, 1, EXTRA.length).setValues([EXTRA]).setFontWeight('bold').setBackground('#0d2229').setFontColor('#ffffff'); } } catch (x) {}
+    const EXTRA = ['Yeniləyici (son işləmə)', 'Son istifadə', 'Bazada şirkət', 'Onlardan fərdi sahibkar', 'Baza son yeniləmə', 'Komanda'];   // L, M, N, O, P, Q sütunları
+    try { const h = s.getRange(1, 1, 1, NC + EXTRA.length).getValues()[0]; if (h[C.seen] !== HEAD[C.seen] || EXTRA.some((t, k) => h[NC + k] !== t)) { s.getRange(1, C.seen + 1).setValue(HEAD[C.seen]); s.getRange(1, NC + 1, 1, EXTRA.length).setValues([EXTRA]).setFontWeight('bold').setBackground('#0d2229').setFontColor('#ffffff'); try { s.getRange(2, TEAM, s.getMaxRows() - 1, 1).setDataValidation(SpreadsheetApp.newDataValidation().requireValueInList(['Rəhbər', 'Mühasib'], true).setAllowInvalid(true).build()); } catch (x) {} } } catch (x) {}
     const touch = i => { s.getRange(i + 2, C.seen + 1, 1, 2).setValues([[now, ver]]); if (q.upd != null) s.getRange(i + 2, NC + 1).setValue(String(q.upd).slice(0, 120)); };   // L sütunu: yeniləyicinin son işləməsi
     if (q.a === 'sync') {
       const i = find(r => String(r[C.dev]).trim() === dev);
