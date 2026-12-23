@@ -9,6 +9,7 @@ package main
 import (
 	"archive/zip"
 	"bytes"
+	"context"
 	"crypto"
 	"crypto/rsa"
 	"crypto/sha256"
@@ -30,7 +31,7 @@ import (
 	"unicode/utf16"
 )
 
-const HostVer = "2"
+const HostVer = "3"
 const HostName = "az.datax.yenileyici"
 const TaskName = "DataX Advisory yenileme"
 
@@ -318,6 +319,126 @@ func httpGet(url string, hdr map[string]string) ([]byte, int, error) {
 	return b, 200, err
 }
 
+// Yenilik faylı (4–5 MB) ayrıca yüklənir (23.12.2026: zəif internetdə 60 saniyəyə çatmırdı və hər dəfə sıfırdan başlayırdı).
+// Yüklənən hissə diskdə qalır: internet kəsilsə, Chrome bağlansa və ya vaxt bitsə, növbəti yoxlama qaldığı yerdən davam edir.
+var (
+	dlMax   = 10 * time.Minute
+	dlStall = 45 * time.Second
+)
+var dlClient = &http.Client{} // ümumi vaxt həddi yoxdur: həddi context qoyur
+
+func partFile(sha string) string {
+	return filepath.Join(appDir, "yukle-"+strings.ToLower(sha)[:16]+".part")
+}
+
+// Köhnə versiyaların yarımçıq faylları silinir
+func cleanParts(keep string) {
+	l, _ := filepath.Glob(filepath.Join(appDir, "yukle-*.part"))
+	for _, f := range l {
+		if f != keep {
+			_ = os.Remove(f)
+		}
+	}
+}
+
+func download(url, sha string) ([]byte, error) {
+	if !regexp.MustCompile(`^[0-9a-fA-F]{64}$`).MatchString(sha) {
+		return nil, errors.New("yoxlama cəmi düzgün deyil")
+	}
+	part := partFile(sha)
+	cleanParts(part)
+	ctx, cancel := context.WithTimeout(context.Background(), dlMax)
+	defer cancel()
+	stall := time.AfterFunc(dlStall, cancel)
+	defer stall.Stop()
+	f, err := os.OpenFile(part, os.O_CREATE|os.O_RDWR, 0o644)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	at, err := f.Seek(0, io.SeekEnd)
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("User-Agent", "DataX-yenileyici")
+	req.Header.Set("Accept-Encoding", "identity")
+	if at > 0 {
+		req.Header.Set("Range", fmt.Sprintf("bytes=%d-", at))
+	}
+	r, err := dlClient.Do(req)
+	if err != nil {
+		return nil, dlErr(err, at, -1)
+	}
+	defer r.Body.Close()
+	total := int64(-1)
+	switch r.StatusCode {
+	case 206:
+		var a, b int64
+		if n, _ := fmt.Sscanf(r.Header.Get("Content-Range"), "bytes %d-%d/%d", &a, &b, &total); n != 3 || a != at {
+			_ = f.Truncate(0)
+			return nil, errors.New("server faylın davamını düzgün vermədi")
+		}
+	case 200: // davam dəstəklənmir və ya başlanğıcdır
+		if err := f.Truncate(0); err != nil {
+			return nil, err
+		}
+		if _, err := f.Seek(0, io.SeekStart); err != nil {
+			return nil, err
+		}
+		at, total = 0, r.ContentLength
+	case 416: // fayl artıq tam yüklənib (və ya hissə səhvdir — yoxlama cəmi göstərəcək)
+	default:
+		return nil, fmt.Errorf("HTTP %d", r.StatusCode)
+	}
+	if r.StatusCode != 416 {
+		buf := make([]byte, 64<<10)
+		for {
+			n, err := r.Body.Read(buf)
+			if n > 0 {
+				stall.Reset(dlStall)
+				if _, e := f.Write(buf[:n]); e != nil {
+					return nil, e
+				}
+				at += int64(n)
+			}
+			if err == io.EOF {
+				break
+			}
+			if err != nil {
+				return nil, dlErr(err, at, total)
+			}
+		}
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return nil, err
+	}
+	b, err := io.ReadAll(f)
+	if err != nil {
+		return nil, err
+	}
+	h := sha256.Sum256(b)
+	if hex.EncodeToString(h[:]) != strings.ToLower(sha) {
+		_ = f.Truncate(0) // korlanmış hissə saxlanılmır, növbəti dəfə sıfırdan
+	}
+	return b, nil
+}
+
+func dlErr(err error, at, total int64) error {
+	mb := func(n int64) string { return strings.Replace(fmt.Sprintf("%.1f", float64(n)/1048576), ".", ",", 1) }
+	s := mb(at) + " MB yükləndi"
+	if total > 0 {
+		s = mb(at) + " / " + mb(total) + " MB yükləndi"
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return errors.New(s + ", internet zəifdir, davam ediləcək")
+	}
+	return errors.New(s + ", davam ediləcək (" + shortErr(err) + ")")
+}
+
 type verInfo struct {
 	Version string `json:"version"`
 	File    string `json:"file"`
@@ -424,15 +545,38 @@ type Result struct {
 func lock() (func(), bool) {
 	_ = os.MkdirAll(appDir, 0o755)
 	p := filepath.Join(appDir, "yenile.lock")
-	if st, err := os.Stat(p); err == nil && time.Since(st.ModTime()) > 10*time.Minute {
+	if st, err := os.Stat(p); err == nil && time.Since(st.ModTime()) > lockStale(p) {
 		_ = os.Remove(p)
 	}
 	f, err := os.OpenFile(p, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
 	if err != nil {
 		return nil, false
 	}
+	_, _ = f.WriteString("h" + HostVer)
 	f.Close()
-	return func() { _ = os.Remove(p) }, true
+	// Uzun yükləmədə kilid canlı saxlanılır; proqram yarıda bağlansa, 2 dəqiqəyə özü açılır (əvvəl 10 dəqiqə gözləyirdi)
+	stop := make(chan struct{})
+	go func() {
+		t := time.NewTicker(20 * time.Second)
+		defer t.Stop()
+		for {
+			select {
+			case <-stop:
+				return
+			case n := <-t.C:
+				_ = os.Chtimes(p, n, n)
+			}
+		}
+	}()
+	return func() { close(stop); _ = os.Remove(p) }, true
+}
+
+// Köhnə yeniləyicinin kilidi yenilənmir (boş fayl) — ona əvvəlki kimi 10 dəqiqə vaxt verilir
+func lockStale(p string) time.Duration {
+	if b, err := os.ReadFile(p); err == nil && len(b) > 0 {
+		return 2 * time.Minute
+	}
+	return 10 * time.Minute
 }
 
 func checkUpdate() Result {
@@ -503,7 +647,7 @@ func checkUpdate() Result {
 		res.Error = "imza düzgün deyil: yenilik rədd edildi"
 		return res
 	}
-	zb, _, err := httpGet(src+"/"+vj.File, nil)
+	zb, err := download(src+"/"+vj.File, vj.Sha256)
 	if err != nil {
 		res.Error = "fayl yüklənmədi: " + err.Error()
 		return res
@@ -519,6 +663,7 @@ func checkUpdate() Result {
 		logf("Yeniləmə alınmadı (%s → %s): %v", cur, vj.Version, err)
 		return res
 	}
+	cleanParts("")
 	writeChannelMark(ext, c)
 	selfUpdate(ext)
 	res.Ok, res.Updated, res.Netice = true, true, "yeniləndi "+cur+" -> "+v
@@ -547,7 +692,7 @@ func heartbeat(ext string, r Result) {
 	if !strings.HasPrefix(strings.ToLower(ext), strings.ToLower(appDir)) {
 		yer = "xüsusi qovluq"
 	}
-	b, _ := json.Marshal(map[string]string{"son": time.Now().Format("2006-01-02 15:04"), "netice": net, "yer": yer, "usul": "exe"})
+	b, _ := json.Marshal(map[string]string{"son": time.Now().Format("2006-01-02 15:04"), "netice": net, "yer": yer, "usul": "exe" + HostVer})
 	_ = os.WriteFile(filepath.Join(ext, "yenileyici.json"), b, 0o644)
 }
 
